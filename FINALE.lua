@@ -1,4 +1,4 @@
--- FINAL DEFENSIVE AUTO-SCROLL + SEASONPASS STORE CONTENT FIX
+-- FINAL DEFENSIVE AUTO-SCROLL + SEASONPASS SIZE FIX
 -- Put in StarterPlayerScripts (LocalScript)
 
 local Players = game:GetService("Players")
@@ -117,7 +117,7 @@ if workspace.CurrentCamera then
 end
 
 -- ---------- scrolling frames management ----------
-local managed = {} -- entries: { frame = ScrollingFrame, layout = layoutObj, contentFrame = Frame|nil, currentY = number }
+local managed = {} -- entries: { frame = ScrollingFrame, layout = layoutObj, currentY = number }
 
 local function findLayout(sf)
 	return sf:FindFirstChildOfClass("UIListLayout")
@@ -125,105 +125,67 @@ local function findLayout(sf)
 		or sf:FindFirstChildOfClass("UIPageLayout")
 end
 
-local function findManagedEntry(frame)
-	for _, e in ipairs(managed) do
-		if e.frame == frame then return e end
-	end
-	return nil
-end
-
-local function hookLayoutToFrame(sf, entry, layoutObj, contentFrame)
-	-- Unify: layoutObj is the UIList/UIGrid inside either the scrollingFrame or its Content child
-	entry.layout = layoutObj
-	entry.contentFrame = contentFrame
-
-	local function updateCanvasFromLayout()
-		safePcall(function()
-			if not entry or not entry.frame or not entry.frame.Parent then return end
-			local acs = layoutObj.AbsoluteContentSize
-			if acs and (acs.Y > 0 or acs.X > 0) then
-				if layoutObj:IsA("UIGridLayout") then
-					-- grid usually needs both axis; but store frames often only care Y
-					entry.frame.CanvasSize = UDim2.new(0, acs.X, 0, acs.Y)
-				else
-					entry.frame.CanvasSize = UDim2.new(0, 0, 0, acs.Y)
-				end
-				dbg("Updated CanvasSize from layout for", entry.frame:GetFullName(), acs)
-			end
-		end, "updateCanvasFromLayout for "..tostring(entry and entry.frame and entry.frame:GetFullName()))
-	end
-
-	-- listen to changes
-	layoutObj:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(updateCanvasFromLayout)
-	-- immediate set
-	task.defer(updateCanvasFromLayout)
-end
-
 local function addManaged(sf)
 	safePcall(function()
-		-- avoid duplicates
-		if findManagedEntry(sf) then return end
-
+		for _, e in ipairs(managed) do if e.frame == sf then return end end
 		local layout = findLayout(sf)
-		local entry = { frame = sf, layout = layout, contentFrame = nil, currentY = (sf.CanvasPosition and sf.CanvasPosition.Y) or 0 }
+		local entry = { frame = sf, layout = layout, currentY = (sf.CanvasPosition and sf.CanvasPosition.Y) or 0 }
 		table.insert(managed, entry)
 
-		-- ensure manual scroll still works
+		-- ensure user can still scroll manually
 		sf.ScrollingEnabled = true
 		sf.ScrollBarThickness = 8
 
 		dbg("Managed added:", sf:GetFullName())
 
-		-- If layout is directly on the ScrollingFrame, hook it
+		-- If layout exists, update CanvasSize from AbsoluteContentSize
 		if layout then
-			hookLayoutToFrame(sf, entry, layout, nil)
-		end
-
-		-- Fallback for frames that use a 'Content' child (your Store case)
-		-- If the scrolling frame has a child named "Content" that holds the layout, attach that instead
-		local content = sf:FindFirstChild("Content")
-		if content and content:IsA("Frame") then
-			local innerLayout = content:FindFirstChildOfClass("UIListLayout") or content:FindFirstChildOfClass("UIGridLayout") or content:FindFirstChildOfClass("UIPageLayout")
-			if innerLayout then
-				-- override layout hooking to use the content's layout
-				hookLayoutToFrame(sf, entry, innerLayout, content)
-				dbg("Hooked Content layout for", sf:GetFullName(), "via", content:GetFullName())
-			else
-				-- If no layout yet inside content, watch for it
-				content.DescendantAdded:Connect(function(d)
-					if d and (d:IsA("UIListLayout") or d:IsA("UIGridLayout") or d:IsA("UIPageLayout")) then
-						if not entry.layout then
-							hookLayoutToFrame(sf, entry, d, content)
-							dbg("Found layout inside Content later for", sf:GetFullName(), d:GetFullName())
-						end
-					end
-				end)
-			end
-
-			-- Also, if content uses AutomaticSize or AbsoluteSize to expand, keep a watcher to set CanvasSize as fallback
-			-- This covers cases where AbsoluteCanvasSize is available and more reliable
-			coroutine.wrap(function()
-				while entry.frame and entry.frame.Parent do
-					local ok, acs = pcall(function() return sf.AbsoluteCanvasSize end)
-					if ok and acs and acs.Y and acs.Y > 0 then
-						-- If AbsoluteCanvasSize is present and meaningful, use it to compute CanvasSize (no-op usually)
-						-- but also ensure frame.CanvasSize is consistent if layout not present
-						if not entry.layout then
+			local function updateCanvas()
+				safePcall(function()
+					local acs = layout.AbsoluteContentSize
+					if acs and (acs.Y > 0 or acs.X > 0) then
+						if layout:IsA("UIGridLayout") then
+							sf.CanvasSize = UDim2.new(0, acs.X, 0, acs.Y)
+						else
 							sf.CanvasSize = UDim2.new(0, 0, 0, acs.Y)
-							dbg("Set CanvasSize from AbsoluteCanvasSize for", sf:GetFullName(), acs.Y)
 						end
 					end
-					task.wait(1)
-				end
-			end)()
+				end, "updateCanvas for "..sf:GetFullName())
+			end
+			layout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(updateCanvas)
+			task.defer(updateCanvas)
 		end
 
-		-- Listen for future layout additions directly under the ScrollingFrame (in case layout spawns later)
-		sf.DescendantAdded:Connect(function(d)
-			if not entry.layout and (d:IsA("UIListLayout") or d:IsA("UIGridLayout") or d:IsA("UIPageLayout")) then
-				hookLayoutToFrame(sf, entry, d, (d.Parent and d.Parent ~= sf) and d.Parent or nil)
-				dbg("Late layout attached for", sf:GetFullName(), d:GetFullName())
-			end
+		-- fallback: if children added later, try to attach layout and update CanvasSize
+		sf.DescendantAdded:Connect(function()
+			task.defer(function()
+				if not entry.layout then
+					entry.layout = findLayout(sf)
+					if entry.layout then
+						dbg("Layout found later for:", sf:GetFullName())
+						entry.layout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+							safePcall(function()
+								local acs = entry.layout.AbsoluteContentSize
+								if entry.layout:IsA("UIGridLayout") then
+									sf.CanvasSize = UDim2.new(0, acs.X, 0, acs.Y)
+								else
+									sf.CanvasSize = UDim2.new(0, 0, 0, acs.Y)
+								end
+							end, "DescendantAdded layout update for "..sf:GetFullName())
+						end)
+						task.defer(function()
+							safePcall(function()
+								local acs = entry.layout.AbsoluteContentSize
+								if entry.layout:IsA("UIGridLayout") then
+									sf.CanvasSize = UDim2.new(0, acs.X, 0, acs.Y)
+								else
+									sf.CanvasSize = UDim2.new(0, 0, 0, acs.Y)
+								end
+							end, "deferred layout set for "..sf:GetFullName())
+						end)
+					end
+				end
+			end)
 		end)
 	end, "addManaged")
 end
@@ -233,20 +195,19 @@ local function computeContentHeight(entry)
 	local f = entry.frame
 	if not f then return 0 end
 
-	-- 1: Prefer AbsoluteCanvasSize (most reliable)
+	-- 1: Prefer AbsoluteCanvasSize
 	if f.AbsoluteCanvasSize and f.AbsoluteCanvasSize.Y and f.AbsoluteCanvasSize.Y > 0 then
 		return f.AbsoluteCanvasSize.Y
 	end
 
-	-- 2: If we have a layout (direct or inside Content), prefer its AbsoluteContentSize
-	if entry.layout and entry.layout.AbsoluteContentSize and entry.layout.AbsoluteContentSize.Y and entry.layout.AbsoluteContentSize.Y > 0 then
+	-- 2: layout AbsoluteContentSize
+	if entry.layout and entry.layout.AbsoluteContentSize and entry.layout.AbsoluteContentSize.Y > 0 then
 		return entry.layout.AbsoluteContentSize.Y
 	end
 
-	-- 3: Sum children heights as fallback (for very custom UIs)
+	-- 3: sum children as fallback
 	local total = 0
-	local targetParent = entry.contentFrame or f
-	for _, child in ipairs(targetParent:GetChildren()) do
+	for _, child in ipairs(f:GetChildren()) do
 		if child:IsA("GuiObject") and not child:IsA("UILayout") then
 			if child.AbsoluteSize and child.AbsoluteSize.Y then
 				total = total + math.max(0, child.AbsoluteSize.Y)
@@ -260,12 +221,11 @@ local function getMaxScroll(entry)
 	local f = entry.frame
 	if not f or not f.Parent then return 0 end
 
-	-- prefer AbsoluteCanvasSize & AbsoluteWindowSize if present
+	-- prefer AbsoluteCanvasSize/Window if present
 	if f.AbsoluteCanvasSize and f.AbsoluteWindowSize and f.AbsoluteCanvasSize.Y and f.AbsoluteWindowSize.Y and f.AbsoluteWindowSize.Y > 0 then
 		return math.max(0, f.AbsoluteCanvasSize.Y - f.AbsoluteWindowSize.Y)
 	end
 
-	-- fallback to contentHeight - frame size (AbsoluteSize)
 	local content = computeContentHeight(entry)
 	if f.AbsoluteSize and f.AbsoluteSize.Y and f.AbsoluteSize.Y > 0 then
 		return math.max(0, content - f.AbsoluteSize.Y)
@@ -288,30 +248,14 @@ local function rescanAll()
 			if ui.Name == "SeasonPassUI" then
 				for _, d in ipairs(ui:GetDescendants()) do
 					if d.Name == "Store" then
-						-- If the 'Store' itself is a scrollingframe (rare)
 						if d:IsA("ScrollingFrame") then
 							addManaged(d)
-							dbg("Attached Store (direct) as ScrollingFrame:", d:GetFullName())
+							dbg("Attached Store as ScrollingFrame:", d:GetFullName())
 						else
-							-- Look inside 'Store' for an inner ScrollingFrame (your case)
 							for _, inner in ipairs(d:GetDescendants()) do
 								if inner:IsA("ScrollingFrame") then
 									addManaged(inner)
 									dbg("Attached inner ScrollingFrame inside Store:", inner:GetFullName())
-									-- Immediately try to attach Content layout if available (explicit)
-									-- This ensures the specific store case gets priority
-									local content = inner:FindFirstChild("Content")
-									if content and content:IsA("Frame") then
-										local il = content:FindFirstChildOfClass("UIListLayout") or content:FindFirstChildOfClass("UIGridLayout")
-										if il then
-											local entry = findManagedEntry(inner)
-											if entry then
-												-- override layout/content and hook
-												hookLayoutToFrame(inner, entry, il, content)
-												dbg("Force-hooked Content layout for Store ScrollingFrame:", inner:GetFullName(), "->", content:GetFullName())
-											end
-										end
-									end
 								end
 							end
 						end
